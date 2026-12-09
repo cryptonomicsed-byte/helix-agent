@@ -389,6 +389,15 @@ class ContactMemory:
             return False
 
 
+def parse_frame(raw) -> list | None:
+    """One relay frame as a non-empty list, or None for anything else (never raises)."""
+    try:
+        msg = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    return msg if isinstance(msg, list) and msg else None
+
+
 # ── Agent ─────────────────────────────────────────────────────────────────────
 class AuthRejected(RuntimeError):
     """The relay refused our NIP-42 credentials. Retrying will not help."""
@@ -508,10 +517,13 @@ class Agent:
         """Drive one relay connection until it closes. Raises on CLOSED/AuthRejected."""
         pending_auth = None
         try:
-            first = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+            first = parse_frame(await asyncio.wait_for(ws.recv(), timeout=5.0))
         except asyncio.TimeoutError:
             first = None
-        if first and first[0] == "AUTH":
+        # A first frame that is not JSON, not a list, or an AUTH without a string
+        # challenge is ignored (we just subscribe) instead of crashing the session
+        # and sending us round the reconnect loop.
+        if first and first[0] == "AUTH" and len(first) > 1 and isinstance(first[1], str):
             pending_auth = await self._authenticate(ws, first[1])
         else:
             await ws.send(json.dumps(self._req()))
@@ -520,15 +532,14 @@ class Agent:
 
         while True:
             try:
-                msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=120.0))
+                raw = await asyncio.wait_for(ws.recv(), timeout=120.0)
             except asyncio.TimeoutError:
                 await ws.ping()
                 continue
-            except ValueError:
+            msg = parse_frame(raw)
+            if msg is None:
                 continue
-            if not isinstance(msg, list) or not msg:
-                continue
-            if msg[0] == "AUTH" and len(msg) > 1:
+            if msg[0] == "AUTH" and len(msg) > 1 and isinstance(msg[1], str):
                 pending_auth = await self._authenticate(ws, msg[1])
             elif msg[0] == "OK" and len(msg) > 2 and msg[1] == pending_auth:
                 pending_auth = None
