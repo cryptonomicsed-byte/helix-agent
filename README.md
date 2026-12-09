@@ -24,7 +24,11 @@ Set `HELIX_BRAIN_URL` to the business's agent-voice HTTP bridge (for example
 `http://127.0.0.1:8401`, enabled there by `AGENT_VOICE_HTTP_PORT`). Chat then
 goes to the same card-grounded agent that answers that business's calls. Set
 `HELIX_CARD_ID` as well and the agent refuses to start (exit code 3) if the
-bridge serves a different card.
+bridge serves a different card. The check is repeated
+while running (at most every 30 s, `Config.brain_check_ttl`): if the bridge starts
+serving a different card, or cannot be asked, the agent stops using it and
+answers with the safe "try again" text until the right card is back. It logs
+this once when it starts and once when it recovers.
 
 Without a brain URL the agent calls OmniRouter directly. Point
 `HELIX_SYSTEM_PROMPT_FILE` at the helixmain compiler's `system-prompt.md` to
