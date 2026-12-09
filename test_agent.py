@@ -350,3 +350,99 @@ def test_compiled_system_prompt_file_is_used(tmp_path):
     f.write_text("You are the AI employee of Santino's Pizza.")
     sk, _ = keypair()
     assert "Santino" in A.system_prompt(A.Config(seckey=sk, system_prompt_file=str(f)))
+
+
+# -- the brain's business card is re-checked while running --------------------
+
+async def _switchable_bridge(state):
+    """Loopback bridge whose served card (and health) can change between calls."""
+    chats = []
+
+    async def handle(reader, writer):
+        head = await reader.readuntil(b"\r\n\r\n")
+        line = head.split(b"\r\n")[0].decode()
+        length = 0
+        for h in head.split(b"\r\n"):
+            if h.lower().startswith(b"content-length:"):
+                length = int(h.split(b":")[1])
+        body = await reader.readexactly(length) if length else b""
+        if line.startswith("GET /health"):
+            state["health_calls"] += 1
+            out, code = ({"status": "ok", "card_id": state["card"]}, 200) if state["up"] \
+                else ({"error": "down"}, 503)
+        else:
+            req = json.loads(body)
+            chats.append(req)
+            out, code = {"reply": f"as {state['card']}: " + req["message"]}, 200
+        data = json.dumps(out).encode()
+        writer.write(b"HTTP/1.1 %d OK\r\nContent-Type: application/json\r\n"
+                     b"Content-Length: %d\r\nConnection: close\r\n\r\n" % (code, len(data)) + data)
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    return server, f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}", chats
+
+
+async def _ask(agent, pub, user_sk, text):
+    ev = A.build_reply_event("nip44", pub, text, user_sk)
+    return read_reply(await agent.respond(agent.accept(ev)), user_sk, pub).text
+
+
+async def test_card_swap_after_startup_stops_brain_answers(tmp_path):
+    state = {"card": "dna_abc", "up": True, "health_calls": 0}
+    server, url, chats = await _switchable_bridge(state)
+    sk, pub = keypair()
+    agent = A.Agent(A.Config(seckey=sk, state_dir=str(tmp_path), brain_url=url,
+                             card_id="dna_abc", brain_check_ttl=0))
+    user_sk, _ = keypair()
+    try:
+        await A.check_brain(agent.cfg)                              # startup check passes
+        assert await _ask(agent, pub, user_sk, "hello") == "as dna_abc: hello"
+        state["card"] = "dna_other"                                 # brain now another business
+        assert await _ask(agent, pub, user_sk, "prices?") == A.UNAVAILABLE
+        assert len(chats) == 1                                      # that message never reached it
+        assert agent.stats["brain_mismatch"] == 1
+        state["card"] = "dna_abc"                                   # fixed again: recovers
+        assert await _ask(agent, pub, user_sk, "back?") == "as dna_abc: back?"
+    finally:
+        server.close()
+
+
+async def test_unverifiable_brain_fails_closed(tmp_path):
+    state = {"card": "dna_abc", "up": False, "health_calls": 0}
+    server, url, chats = await _switchable_bridge(state)
+    sk, pub = keypair()
+    agent = A.Agent(A.Config(seckey=sk, state_dir=str(tmp_path), brain_url=url,
+                             card_id="dna_abc", brain_check_ttl=0))
+    user_sk, _ = keypair()
+    try:
+        assert await _ask(agent, pub, user_sk, "hello?") == A.UNAVAILABLE
+        assert chats == [] and agent.stats["brain_unverified"] == 1
+    finally:
+        server.close()
+
+
+async def test_card_check_is_cached_between_messages(tmp_path):
+    state = {"card": "dna_abc", "up": True, "health_calls": 0}
+    server, url, _ = await _switchable_bridge(state)
+    sk, pub = keypair()
+    agent = A.Agent(A.Config(seckey=sk, state_dir=str(tmp_path), brain_url=url,
+                             card_id="dna_abc", brain_check_ttl=60))
+    user_sk, _ = keypair()
+    try:
+        for i in range(3):
+            await _ask(agent, pub, user_sk, f"m{i}")
+        assert state["health_calls"] == 1                           # not one per message
+        agent._brain_ok_until = 0                                   # TTL expires
+        await _ask(agent, pub, user_sk, "m3")
+        assert state["health_calls"] == 2
+    finally:
+        server.close()
+
+
+async def test_no_card_check_without_a_brain_or_card_id(ctx):
+    agent, _, agent_pub = ctx                                       # OmniRouter mode, stub llm
+    user_sk, _ = keypair()
+    assert await _ask(agent, agent_pub, user_sk, "hi") == "echo:hi"
+    assert agent.stats["brain_mismatch"] == 0 and agent.stats["brain_unverified"] == 0

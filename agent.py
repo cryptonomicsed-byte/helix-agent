@@ -69,6 +69,7 @@ class Config:
     # separate OmniRouter prompt.
     brain_url: str = ""
     card_id: str = ""              # expected card; the bridge must report the same one
+    brain_check_ttl: int = 30      # re-verify the card this often (seconds) while chatting
     system_prompt_file: str = ""   # OmniRouter mode: the compiler's system-prompt.md
     memory: str = "off"            # "minipae": persist per-contact history (opt-in)
 
@@ -414,6 +415,8 @@ class Agent:
         self._recent = defaultdict(deque)                # per-sender rate window
         self._in_flight = 0
         self._tasks: set = set()
+        self._brain_ok_until = 0.0                       # card verified until this time
+        self._brain_was_ok = True                        # for log-on-change only
 
     def _rate_ok(self, sender: str) -> bool:
         window, now = self._recent[sender], time.time()
@@ -452,6 +455,37 @@ class Agent:
             return None
         return msg
 
+    async def _brain_is_right(self) -> bool:
+        """Is the brain still serving OUR business card? Re-checked every brain_check_ttl s.
+
+        Fails closed: a wrong card, or a brain we cannot ask, means no answer from
+        the brain (the contact gets the safe fallback), because a different
+        business's voice is worse than a short delay.
+        """
+        if not (self.cfg.brain_url and self.cfg.card_id):
+            return True
+        if time.time() < self._brain_ok_until:
+            return True
+        try:
+            await check_brain(self.cfg)
+        except BrainMismatch as exc:
+            self.stats["brain_mismatch"] += 1
+            if self._brain_was_ok:
+                log.critical("%s — refusing to answer from this brain", exc)
+            self._brain_was_ok = False
+            return False
+        except Exception as exc:
+            self.stats["brain_unverified"] += 1
+            if self._brain_was_ok:
+                log.error("cannot verify brain card (%s) — not answering from it", type(exc).__name__)
+            self._brain_was_ok = False
+            return False
+        if not self._brain_was_ok:
+            log.info("brain card verified again")
+        self._brain_was_ok = True
+        self._brain_ok_until = time.time() + self.cfg.brain_check_ttl
+        return True
+
     async def respond(self, msg: Inbound) -> dict:
         """One chat turn for one sender; returns the signed reply event."""
         async with self._locks[msg.sender]:
@@ -460,7 +494,10 @@ class Agent:
             if self.memory is not None and not history:      # first turn since start
                 history.extend(await loop.run_in_executor(None, self.memory.load, msg.sender))
             history.append({"role": "user", "content": msg.text})
-            reply = await self.llm(self.cfg, list(history)[-self.cfg.context_turns:])
+            if await self._brain_is_right():
+                reply = await self.llm(self.cfg, list(history)[-self.cfg.context_turns:])
+            else:
+                reply = UNAVAILABLE
             if reply == UNAVAILABLE:
                 history.pop()                 # a failed turn is not conversation history
             else:
