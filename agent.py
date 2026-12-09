@@ -62,6 +62,7 @@ class Config:
     context_turns: int = 6
     max_age: int = 3600            # ignore messages older than this (seconds)
     max_future: int = 300          # ... or timestamped further ahead than this
+    max_reply_bytes: int = 16000   # longer replies are cut; NIP-44 itself stops at 65535
     max_in_flight: int = 32        # bounded work queue; excess is dropped, not queued
     rate_per_minute: int = 20      # per-sender
     # One brain per business: when set, chat goes to the agent-voice HTTP
@@ -257,6 +258,42 @@ def build_reply_event(transport: str, recipient_hex: str, plaintext: str, seckey
             _nip44_seal(json.dumps(seal, separators=(",", ":")), throwaway, recipient_hex),
             p_tag, throwaway)
     raise ValueError(f"unknown transport {transport}")
+
+
+def fit_reply(text: str, limit: int) -> str:
+    """Make a reply sendable: NIP-44 cannot encrypt an empty or >65535-byte text.
+
+    Empty (or whitespace-only) text becomes UNAVAILABLE. Over-long text is cut on
+    a character boundary and ends with "…" so the reader can see it was cut.
+    """
+    text = text.strip() if isinstance(text, str) else ""
+    if not text:
+        return UNAVAILABLE
+    data = text.encode("utf-8")
+    if len(data) <= limit:
+        return text
+    marker = "…"
+    cut = data[:max(limit - len(marker.encode()), 1)].decode("utf-8", errors="ignore")
+    return cut.rstrip() + marker
+
+
+def build_fitting_reply(transport: str, recipient_hex: str, text: str, seckey: bytes,
+                        limit: int) -> tuple[dict, str]:
+    """build_reply_event -> (event, text actually sent), shrinking the text if wrapping pushes a layer over NIP-44's cap.
+
+    A NIP-17 reply is encrypted three times and each layer grows the payload, so
+    the largest text that fits is smaller than 65535 bytes.
+    """
+    text = fit_reply(text, limit)
+    while True:
+        try:
+            return build_reply_event(transport, recipient_hex, text, seckey), text
+        except ValueError as e:
+            if "NIP-44 limits" not in str(e) or limit <= 200:
+                raise
+            limit //= 2
+            log.warning("reply too large to encrypt for %s; cutting to %d bytes", transport, limit)
+            text = fit_reply(text, limit)
 
 
 # ── Replay protection ─────────────────────────────────────────────────────────
@@ -461,13 +498,19 @@ class Agent:
                 history.extend(await loop.run_in_executor(None, self.memory.load, msg.sender))
             history.append({"role": "user", "content": msg.text})
             reply = await self.llm(self.cfg, list(history)[-self.cfg.context_turns:])
-            if reply == UNAVAILABLE:
+            if not isinstance(reply, str) or not reply.strip():
+                log.warning("brain returned an empty reply; sending the safe fallback")
+                reply = UNAVAILABLE
+            # fit_reply + wrapping may cut the text further; history keeps what was really sent
+            event, sent = build_fitting_reply(msg.transport, msg.sender, reply,
+                                              self.cfg.seckey, self.cfg.max_reply_bytes)
+            if sent == UNAVAILABLE:
                 history.pop()                 # a failed turn is not conversation history
             else:
-                history.append({"role": "assistant", "content": reply})
+                history.append({"role": "assistant", "content": sent})
                 if self.memory is not None:
                     await loop.run_in_executor(None, self.memory.save, msg.sender, list(history))
-        return build_reply_event(msg.transport, msg.sender, reply, self.cfg.seckey)
+        return event
 
     async def _work(self, ws, msg: Inbound):
         try:

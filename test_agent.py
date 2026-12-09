@@ -350,3 +350,55 @@ def test_compiled_system_prompt_file_is_used(tmp_path):
     f.write_text("You are the AI employee of Santino's Pizza.")
     sk, _ = keypair()
     assert "Santino" in A.system_prompt(A.Config(seckey=sk, system_prompt_file=str(f)))
+
+
+# -- empty and over-long replies ---------------------------------------------
+
+def fixed_llm(text):
+    async def llm(cfg, messages):
+        return text
+    return llm
+
+
+@pytest.mark.parametrize("transport", ["nip04", "nip44", "wrap1", "nip17"])
+@pytest.mark.parametrize("empty", ["", "   \n"])
+async def test_empty_reply_sends_the_safe_fallback_and_is_not_remembered(tmp_path, transport, empty):
+    sk, pub = keypair()
+    agent = A.Agent(A.Config(seckey=sk, state_dir=str(tmp_path)), llm=fixed_llm(empty))
+    user_sk, user_pub = keypair()
+    msg = agent.accept(A.build_reply_event(transport, pub, "hi", user_sk))
+    reply = await agent.respond(msg)
+    assert read_reply(reply, user_sk, pub).text == A.UNAVAILABLE
+    assert list(agent.conversations[user_pub]) == []
+
+
+@pytest.mark.parametrize("transport", ["nip04", "nip44", "wrap1", "nip17"])
+async def test_overlong_reply_is_cut_marked_and_still_delivered(tmp_path, transport):
+    sk, pub = keypair()
+    big = "é" * 40000                                    # 80,000 bytes: over NIP-44's 65,535
+    agent = A.Agent(A.Config(seckey=sk, state_dir=str(tmp_path)), llm=fixed_llm(big))
+    user_sk, user_pub = keypair()
+    msg = agent.accept(A.build_reply_event(transport, pub, "hi", user_sk))
+    reply = await agent.respond(msg)
+    text = read_reply(reply, user_sk, pub).text
+    assert text.endswith("…") and 0 < len(text.encode()) <= agent.cfg.max_reply_bytes
+    assert text[:-1] == "é" * (len(text) - 1)            # cut on a character boundary
+    assert list(agent.conversations[user_pub])[-1]["content"] == text   # history = what was sent
+
+
+async def test_reply_that_wraps_over_the_nip44_cap_is_shrunk_not_dropped(tmp_path):
+    # Under 65,535 bytes as text, but three nested NIP-17 layers push it over.
+    sk, pub = keypair()
+    agent = A.Agent(A.Config(seckey=sk, state_dir=str(tmp_path), max_reply_bytes=65000),
+                    llm=fixed_llm("x" * 65000))
+    with pytest.raises(ValueError):                      # proves the premise
+        A.build_reply_event("nip17", keypair()[1], "x" * 65000, sk)
+    user_sk, _ = keypair()
+    reply = await agent.respond(agent.accept(A.build_reply_event("nip17", pub, "hi", user_sk)))
+    text = read_reply(reply, user_sk, pub).text
+    assert text.endswith("…") and 1000 < len(text) < 65000
+
+
+def test_normal_reply_is_untouched():
+    assert A.fit_reply("  hello  ", 16000) == "hello"
+    assert A.fit_reply("a" * 16000, 16000) == "a" * 16000

@@ -33,6 +33,12 @@ ground it; otherwise it uses a generic prompt.
 If the brain fails, the contact gets a short "try again" reply and the failed
 turn is not kept as history.
 
+An empty reply gets the same "try again" text. A reply over `max_reply_bytes`
+(default 16,000 bytes of UTF-8) is cut on a character boundary and ends with
+"…"; NIP-44 cannot encrypt more than 65,535 bytes, and a NIP-17 reply is wrapped
+three times, so it is cut further if needed. History keeps the text that was
+actually sent.
+
 ## Memory
 
 History is in RAM only by default. `HELIX_MEMORY=minipae` persists each
