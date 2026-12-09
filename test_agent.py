@@ -350,3 +350,50 @@ def test_compiled_system_prompt_file_is_used(tmp_path):
     f.write_text("You are the AI employee of Santino's Pizza.")
     sk, _ = keypair()
     assert "Santino" in A.system_prompt(A.Config(seckey=sk, system_prompt_file=str(f)))
+
+
+# -- dropped messages are not marked as handled ------------------------------
+
+def test_rate_limited_message_is_not_marked_seen_and_is_answered_on_redelivery(ctx):
+    agent, _, agent_pub = ctx
+    agent.cfg.rate_per_minute = 1
+    user_sk, _ = keypair()
+    first = A.build_reply_event("nip44", agent_pub, "one", user_sk)
+    second = A.build_reply_event("nip44", agent_pub, "two", user_sk)
+    assert agent.accept(first) is not None
+    assert agent.accept(second) is None and agent.stats["rate_limited"] == 1
+    assert not agent.seen.seen([second["id"]])          # dropped, so NOT handled
+    agent._recent.clear()                                # the minute passes
+    redelivered = agent.accept(second)                   # relay sends it again
+    assert redelivered is not None and redelivered.text == "two"
+    assert agent.accept(second) is None                  # now it really is a replay
+    assert agent.stats["replay"] == 1
+
+
+def test_overloaded_message_is_not_marked_seen_and_is_answered_on_redelivery(ctx, tmp_path):
+    agent, sk, agent_pub = ctx
+    user_sk, _ = keypair()
+    ev = A.build_reply_event("nip17", agent_pub, "busy?", user_sk)
+    agent._in_flight = agent.cfg.max_in_flight           # at capacity
+    assert agent.accept(ev) is None and agent.stats["shed"] == 1
+    assert agent.stats["replay"] == 0
+    # ... and it must not have been written to disk either: a restart can retry it
+    restarted = A.Agent(A.Config(seckey=sk, state_dir=str(tmp_path)), llm=echo_llm)
+    assert restarted.accept(ev) is not None
+    agent._in_flight = 0
+    assert agent.accept(ev) is not None
+
+
+async def test_dispatch_sheds_load_without_losing_the_message(ctx):
+    agent, _, agent_pub = ctx
+    agent.cfg.max_in_flight = 0
+    user_sk, _ = keypair()
+    ev = A.build_reply_event("nip44", agent_pub, "hello", user_sk)
+    ws = FakeWS()
+    agent.dispatch(ws, ev)
+    await asyncio.sleep(0.05)
+    assert ws.sent == [] and agent.stats["shed"] == 1
+    agent.cfg.max_in_flight = 32                         # load is gone; relay redelivers
+    agent.dispatch(ws, ev)
+    await asyncio.sleep(0.1)
+    assert len(ws.sent) == 1 and ws.sent[0][0] == "EVENT"

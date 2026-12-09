@@ -15,7 +15,9 @@ never sent to the LLM and never answered: it belongs to `agent-voice`.
 
 Dropped without a reply: bad id or signature, wrong addressee, replays (ids are
 persisted in `HELIX_STATE_DIR`), messages older than an hour, senders over the
-rate limit. Message bodies are not logged. A relay that rejects NIP-42
+rate limit. A message dropped for rate limit or overload is *not* marked as
+handled, so if the relay delivers it again (after a reconnect or restart, within
+an hour) it gets answered. Message bodies are not logged. A relay that rejects NIP-42
 credentials stops the process with exit code 2 instead of retrying.
 
 ## One brain per business

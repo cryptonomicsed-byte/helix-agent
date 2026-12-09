@@ -277,9 +277,13 @@ class SeenStore:
                 log.warning("seen-store unavailable (%s); replay protection is in-memory only", e)
                 self.path = None
 
+    def seen(self, ids) -> bool:
+        """True if any of these ids was already handled. Does not record anything."""
+        return any(i in self._ids for i in ids)
+
     def add(self, ids) -> bool:
         """Record ids. Returns False if any of them was already seen."""
-        if any(i in self._ids for i in ids):
+        if self.seen(ids):
             return False
         for i in ids:
             self._ids[i] = None
@@ -443,13 +447,23 @@ class Agent:
             return None
         if not msg.text.strip():
             return None
-        if not self.seen.add(msg.ids):
+        # Admission order matters: an id is only written to the seen-store once
+        # the message is really going to be answered. A message dropped for load
+        # or rate limit stays unseen, so the relay's re-delivery (on reconnect or
+        # restart, within max_age) gets another chance instead of being treated
+        # as a replay.
+        if self.seen.seen(msg.ids):
             self.stats["replay"] += 1
+            return None
+        if self._in_flight >= self.cfg.max_in_flight:
+            self.stats["shed"] += 1
+            log.warning("overloaded — dropping message from %s...", msg.sender[:12])
             return None
         if not self._rate_ok(msg.sender):
             self.stats["rate_limited"] += 1
             log.warning("rate limit hit for %s...", msg.sender[:12])
             return None
+        self.seen.add(msg.ids)
         return msg
 
     async def respond(self, msg: Inbound) -> dict:
@@ -482,10 +496,6 @@ class Agent:
     def dispatch(self, ws, event: dict) -> None:
         msg = self.accept(event)
         if msg is None:
-            return
-        if self._in_flight >= self.cfg.max_in_flight:
-            self.stats["shed"] += 1
-            log.warning("overloaded — dropping message from %s...", msg.sender[:12])
             return
         self._in_flight += 1
         task = asyncio.create_task(self._work(ws, msg))
