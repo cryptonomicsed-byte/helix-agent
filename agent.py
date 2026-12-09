@@ -295,6 +295,7 @@ class SeenStore:
 
 
 # ── Brain ────────────────────────────────────────────────────────────────────
+MAX_AWAITING_OK = 1000          # replies we remember while waiting for the relay's OK
 UNAVAILABLE = "I can't answer right now. Please try again shortly."
 
 
@@ -414,6 +415,9 @@ class Agent:
         self._recent = defaultdict(deque)                # per-sender rate window
         self._in_flight = 0
         self._tasks: set = set()
+        # Replies we published and are still waiting for the relay's OK about:
+        # event id -> recipient pubkey. Bounded; cleared on every new connection.
+        self._awaiting_ok: OrderedDict[str, str] = OrderedDict()
 
     def _rate_ok(self, sender: str) -> bool:
         window, now = self._recent[sender], time.time()
@@ -470,14 +474,33 @@ class Agent:
         return build_reply_event(msg.transport, msg.sender, reply, self.cfg.seckey)
 
     async def _work(self, ws, msg: Inbound):
+        reply_id = None
         try:
-            await ws.send(json.dumps(["EVENT", await self.respond(msg)]))
-            self.stats["replied"] += 1
-            log.info("replied to %s... via %s", msg.sender[:12], msg.transport)
+            reply = await self.respond(msg)
+            reply_id = reply["id"]
+            self._awaiting_ok[reply_id] = msg.sender
+            while len(self._awaiting_ok) > MAX_AWAITING_OK:
+                self._awaiting_ok.popitem(last=False)
+            await ws.send(json.dumps(["EVENT", reply]))
+            self.stats["sent"] += 1
+            log.info("published reply to %s... via %s (waiting for relay OK)",
+                     msg.sender[:12], msg.transport)
         except Exception as exc:
+            self._awaiting_ok.pop(reply_id, None)
             log.error("reply to %s... failed: %s", msg.sender[:12], type(exc).__name__)
         finally:
             self._in_flight -= 1
+
+    def _on_publish_result(self, msg: list) -> None:
+        """The relay's OK for one of our replies: only an OK=true counts as replied."""
+        recipient = self._awaiting_ok.pop(msg[1], "")
+        if msg[2] is True:
+            self.stats["replied"] += 1
+            log.info("relay accepted reply to %s...", recipient[:12])
+        else:
+            self.stats["reply_rejected"] += 1
+            log.error("relay REJECTED reply to %s...: %.120s", recipient[:12],
+                      str(msg[3]) if len(msg) > 3 else "")
 
     def dispatch(self, ws, event: dict) -> None:
         msg = self.accept(event)
@@ -507,6 +530,7 @@ class Agent:
     async def run_session(self, ws) -> None:
         """Drive one relay connection until it closes. Raises on CLOSED/AuthRejected."""
         pending_auth = None
+        self._awaiting_ok.clear()            # OKs for an old connection will never come
         try:
             first = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
         except asyncio.TimeoutError:
@@ -536,6 +560,9 @@ class Agent:
                     raise AuthRejected(str(msg[3] if len(msg) > 3 else ""))
                 log.info("NIP-42 AUTH accepted")
                 await ws.send(json.dumps(self._req()))      # (re)subscribe once authenticated
+            elif (msg[0] == "OK" and len(msg) > 2 and isinstance(msg[1], str)
+                  and msg[1] in self._awaiting_ok):
+                self._on_publish_result(msg)
             elif msg[0] == "CLOSED":
                 reason = str(msg[2]) if len(msg) > 2 else ""
                 if pending_auth is None:                     # not just "auth first, then REQ"
