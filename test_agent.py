@@ -350,3 +350,54 @@ def test_compiled_system_prompt_file_is_used(tmp_path):
     f.write_text("You are the AI employee of Santino's Pizza.")
     sk, _ = keypair()
     assert "Santino" in A.system_prompt(A.Config(seckey=sk, system_prompt_file=str(f)))
+
+
+# -- a strange first frame from the relay must not crash the session ---------
+
+class RawWS(FakeWS):
+    """Like FakeWS but frames are delivered exactly as given (not JSON-encoded)."""
+    def push(self, raw):
+        self._in.put_nowait(raw)
+
+
+BAD_FIRST_FRAMES = ["not json at all", "", "{}", "[]", "null", "123", '"AUTH"', '["AUTH"]',
+                    '["AUTH", 5]', '["AUTH", null]', b"\xff\xfe\x00", "<html>502 Bad Gateway</html>"]
+
+
+@pytest.mark.parametrize("frame", BAD_FIRST_FRAMES, ids=repr)
+async def test_odd_first_frame_is_ignored_and_session_carries_on(ctx, frame):
+    agent, _, agent_pub = ctx
+    user_sk, _ = keypair()
+    ws = RawWS()
+    ws.push(frame)
+    task = asyncio.create_task(agent.run_session(ws))
+    await asyncio.sleep(0.1)
+    assert not task.done(), f"session died: {task.exception() if task.done() else ''}"
+    assert ws.sent and ws.sent[0][0] == "REQ"            # still subscribed
+    ws.push(json.dumps(
+        ["EVENT", "helix-dm-sub", A.build_reply_event("nip44", agent_pub, "still there?", user_sk)]))
+    await asyncio.sleep(0.15)
+    assert any(m[0] == "EVENT" and m[1]["kind"] == 4 for m in ws.sent)   # and it answers
+    task.cancel()
+
+
+async def test_garbage_in_the_middle_of_a_session_is_ignored(ctx):
+    agent, _, agent_pub = ctx
+    ws = RawWS()
+    ws.push(json.dumps(["EOSE", "helix-dm-sub"]))
+    task = asyncio.create_task(agent.run_session(ws))
+    for junk in ("nope", "[]", '["AUTH"]', '["AUTH", 7]', '["OK"]', '["EVENT"]', "7"):
+        ws.push(junk)
+    await asyncio.sleep(0.1)
+    assert not task.done()
+    task.cancel()
+
+
+async def test_a_valid_auth_challenge_first_still_authenticates(ctx):
+    agent, _, _ = ctx
+    ws = RawWS()
+    ws.push(json.dumps(["AUTH", "challenge-1"]))
+    task = asyncio.create_task(agent.run_session(ws))
+    await asyncio.sleep(0.05)
+    assert ws.sent[0][0] == "AUTH" and len(ws.sent) == 1
+    task.cancel()
