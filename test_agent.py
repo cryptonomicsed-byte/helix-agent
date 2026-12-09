@@ -350,3 +350,72 @@ def test_compiled_system_prompt_file_is_used(tmp_path):
     f.write_text("You are the AI employee of Santino's Pizza.")
     sk, _ = keypair()
     assert "Santino" in A.system_prompt(A.Config(seckey=sk, system_prompt_file=str(f)))
+
+
+# -- the relay's OK for our own replies --------------------------------------
+
+async def _session_with_one_reply(agent, agent_pub):
+    """Run a session (no AUTH), feed it one DM, return (ws, task, reply event id)."""
+    user_sk, _ = keypair()
+    ws = FakeWS([["EOSE", "helix-dm-sub"]])
+    task = asyncio.create_task(agent.run_session(ws))
+    await asyncio.sleep(0.05)
+    ws._in.put_nowait(json.dumps(
+        ["EVENT", "helix-dm-sub", A.build_reply_event("nip44", agent_pub, "ping", user_sk)]))
+    await asyncio.sleep(0.15)
+    published = [m for m in ws.sent if m[0] == "EVENT"]
+    assert len(published) == 1
+    return ws, task, published[0][1]["id"]
+
+
+async def test_reply_is_only_counted_as_replied_when_relay_says_ok_true(ctx):
+    agent, _, agent_pub = ctx
+    ws, task, reply_id = await _session_with_one_reply(agent, agent_pub)
+    assert agent.stats["sent"] == 1 and agent.stats["replied"] == 0     # not yet confirmed
+    ws._in.put_nowait(json.dumps(["OK", reply_id, True, ""]))
+    await asyncio.sleep(0.05)
+    assert agent.stats["replied"] == 1 and agent.stats["reply_rejected"] == 0
+    assert reply_id not in agent._awaiting_ok
+    task.cancel()
+
+
+async def test_relay_ok_false_on_our_reply_is_not_counted_as_replied(ctx, caplog):
+    agent, _, agent_pub = ctx
+    ws, task, reply_id = await _session_with_one_reply(agent, agent_pub)
+    with caplog.at_level("ERROR"):
+        ws._in.put_nowait(json.dumps(["OK", reply_id, False, "blocked: not on allowlist"]))
+        await asyncio.sleep(0.05)
+    assert agent.stats["replied"] == 0 and agent.stats["reply_rejected"] == 1
+    assert "REJECTED" in caplog.text and "not on allowlist" in caplog.text
+    task.cancel()
+
+
+async def test_unrelated_ok_messages_are_ignored_and_pending_is_cleared_on_reconnect(ctx):
+    agent, _, agent_pub = ctx
+    ws, task, reply_id = await _session_with_one_reply(agent, agent_pub)
+    ws._in.put_nowait(json.dumps(["OK", "not-ours", False, "x"]))
+    ws._in.put_nowait(json.dumps(["OK", ["unhashable"], True]))
+    await asyncio.sleep(0.05)
+    assert agent.stats["reply_rejected"] == 0 and agent.stats["replied"] == 0
+    task.cancel()
+    await asyncio.sleep(0.01)
+    new_ws = FakeWS([["EOSE", "helix-dm-sub"]])
+    task2 = asyncio.create_task(agent.run_session(new_ws))
+    await asyncio.sleep(0.05)
+    assert reply_id not in agent._awaiting_ok            # old connection's wait is dropped
+    task2.cancel()
+
+
+async def test_failed_send_is_not_counted_and_leaves_nothing_pending(ctx):
+    agent, _, agent_pub = ctx
+    user_sk, _ = keypair()
+
+    class BrokenWS(FakeWS):
+        async def send(self, raw):
+            raise ConnectionError("gone")
+
+    msg = agent.accept(A.build_reply_event("nip44", agent_pub, "hi", user_sk))
+    agent._in_flight = 1
+    await agent._work(BrokenWS(), msg)
+    assert agent.stats["sent"] == 0 and agent.stats["replied"] == 0
+    assert not agent._awaiting_ok and agent._in_flight == 0

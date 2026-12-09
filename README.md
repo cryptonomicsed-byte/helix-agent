@@ -18,6 +18,10 @@ persisted in `HELIX_STATE_DIR`), messages older than an hour, senders over the
 rate limit. Message bodies are not logged. A relay that rejects NIP-42
 credentials stops the process with exit code 2 instead of retrying.
 
+A reply only counts as `replied` once the relay answers `OK true` for it. `OK false`
+is logged as an error and counted as `reply_rejected`; replies the relay never
+acknowledges show up as `sent` minus `replied` minus `reply_rejected`.
+
 ## One brain per business
 
 Set `HELIX_BRAIN_URL` to the business's agent-voice HTTP bridge (for example
