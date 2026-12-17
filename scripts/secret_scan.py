@@ -49,6 +49,9 @@ PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ALLOWLIST: dict[tuple[str, str], str] = {
     ("tests/test_param_validation.py", "assigned-secret"):
         "negative fixture: asserts a refusal message never contains the value",
+    ("tests/fixtures/santinos_demo_card_v4.json", "nostr-secret-hex"):
+        "public demo card's own sha256 content hashes (hash, acting_hash, "
+        "previous_hash, audio asset ref); they are digests, not keys",
 }
 
 #: Files that are binary or generated and would only produce noise.
