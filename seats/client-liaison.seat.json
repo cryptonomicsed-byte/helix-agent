@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "seat": "client-liaison",
+  "name": "Client Liaison",
+  "group": "factory",
+  "purpose": "Asks the business owner, on their own line, to confirm the draft card's short list, and writes the answers back as owner-confirmed. The only human gate in the pipeline: nothing is released until the owner confirms.",
+  "runtime": "helix-agent",
+  "entry_point": {
+    "command": [
+      "python",
+      "liaison_seat.py"
+    ],
+    "subcommands": {
+      "status": "card state, what still waits on the owner, release check",
+      "ask": "build the short list and put the owner message in the hold queue",
+      "reply": "parse the owner's answers; write the new card version and Core's propose body",
+      "deliver": "send approved held messages; no transport is wired, so it reports waiting"
+    },
+    "working_directory": "repo root"
+  },
+  "env": {
+    "required": [
+      "HELIX_CARD",
+      "HELIX_LIAISON_STATE_DIR"
+    ],
+    "optional": [
+      "HELIX_LIAISON_OWNER_CONTACT",
+      "HELIX_LIAISON_MODE",
+      "SPARK_GATEKEEPER_URL",
+      "HELIX_LIAISON_SEND"
+    ]
+  },
+  "state": {
+    "dir_env": "HELIX_LIAISON_STATE_DIR",
+    "layout": [
+      "rounds/",
+      "replies/",
+      "cards/",
+      "proposals/"
+    ],
+    "portable": true
+  },
+  "gates": {
+    "outbound": "every owner message waits in SparkGatekeeper (POST /hold) for a person's approval before any transport is called",
+    "send_switch": "HELIX_LIAISON_SEND=1, default off",
+    "card_writes": "proposals only (Core propose/confirm); the seat never writes Core's canonical card"
+  },
+  "tools": [],
+  "write_tools": false,
+  "models": "none: the liaison is deterministic and calls no model",
+  "owner_line": null,
+  "binding_template": {
+    "runtime": "helix-agent",
+    "role": null,
+    "channels": [
+      "messaging"
+    ],
+    "note": "openbot-agent-binding.json has no client-liaison role yet (enum: front-desk, sales, content, owner-manager). role stays null until Core adds one."
+  }
+}
