@@ -69,7 +69,7 @@ LOCAL_MODULES = {
     "param_validate", "provider_health", "provider_select", "toolbelt",
     "tool_health", "tool_history", "acp_adapter", "messaging", "scripts",
     "alerts", "sandbox", "rate_limit", "skill_manager", "automation",
-    "state_backup", "liaison", "liaison_test_doubles", "liaison_core", "liaison_hold",
+    "state_backup", "liaison", "liaison_test_doubles", "liaison_core", "liaison_hold", "liaison_seat",
 }
 
 
