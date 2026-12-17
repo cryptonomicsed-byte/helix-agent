@@ -25,6 +25,7 @@ FIXTURE = REPO_ROOT / "tests" / "fixtures" / "santinos_demo_card_v4.json"
 OPEN = {L.SEND_GATE_ENV: "1"}
 CLOSED = {}
 AT = "2026-12-16T23:59:00Z"
+RCPT = "rcpt_test_only"
 
 
 def demo_card():
@@ -233,8 +234,8 @@ class HoldRelease(unittest.TestCase):
 class DemoPath(unittest.TestCase):
     def test_same_list_and_message_as_paid(self):
         card = demo_card()
-        paid = L.start_round(card, owner_contact="owner-line", mode=L.PAID, env=CLOSED)
-        demo = L.start_round(card, owner_contact="owner-line", mode=L.DEMO, env=CLOSED)
+        paid = L.start_round(card, owner_contact="owner-line", mode=L.PAID)
+        demo = L.start_round(card, owner_contact="owner-line", mode=L.DEMO)
         self.assertEqual(paid["items"], demo["items"])
         self.assertEqual(paid["message"], demo["message"])
 
@@ -258,7 +259,7 @@ class SendGate(unittest.TestCase):
         fake = FakeTransportForTestsOnly()
         saved = os.environ.pop(L.SEND_GATE_ENV, None)
         try:
-            rec = L.send_to_owner("hi", "owner-line", fake)
+            rec = L.send_to_owner("hi", "owner-line", fake, approval_receipt_id=RCPT)
         finally:
             if saved is not None:
                 os.environ[L.SEND_GATE_ENV] = saved
@@ -266,35 +267,42 @@ class SendGate(unittest.TestCase):
         self.assertIn("gate closed", rec.reason)
         self.assertEqual(fake.calls, [])
 
+    def test_no_approval_means_no_send_even_with_everything_else_ready(self):
+        fake = FakeTransportForTestsOnly()
+        for rid in (None, ""):
+            rec = L.send_to_owner("hi", "owner-line", fake, env=OPEN, approval_receipt_id=rid)
+            self.assertEqual((rec.status, rec.reason), ("not-sent", "not approved in the hold queue"))
+        self.assertEqual(fake.calls, [])
+
     def test_gate_value_must_be_exactly_1(self):
         for v in ("true", "yes", "0", ""):
             self.assertFalse(L.send_gate_open({L.SEND_GATE_ENV: v}))
 
     def test_open_gate_without_transport_is_not_sent(self):
-        rec = L.send_to_owner("hi", "owner-line", None, env=OPEN)
+        rec = L.send_to_owner("hi", "owner-line", None, env=OPEN, approval_receipt_id=RCPT)
         self.assertEqual((rec.status, rec.reason), ("not-sent", "no transport configured"))
 
     def test_no_owner_contact_is_not_sent(self):
         fake = FakeTransportForTestsOnly()
-        rec = L.send_to_owner("hi", None, fake, env=OPEN)
+        rec = L.send_to_owner("hi", None, fake, env=OPEN, approval_receipt_id=RCPT)
         self.assertEqual(rec.status, "not-sent")
         self.assertEqual(fake.calls, [])
 
     def test_transport_error_or_missing_id_is_not_sent(self):
         boom = FakeTransportForTestsOnly(raise_exc=ConnectionError("down"))
-        self.assertEqual(L.send_to_owner("hi", "x", boom, env=OPEN).status, "not-sent")
+        self.assertEqual(L.send_to_owner("hi", "x", boom, env=OPEN, approval_receipt_id=RCPT).status, "not-sent")
         blank = FakeTransportForTestsOnly(provider_id="")
-        rec = L.send_to_owner("hi", "x", blank, env=OPEN)
+        rec = L.send_to_owner("hi", "x", blank, env=OPEN, approval_receipt_id=RCPT)
         self.assertEqual((rec.status, rec.provider_id), ("not-sent", None))
 
     def test_sent_only_with_a_provider_id(self):
         fake = FakeTransportForTestsOnly(provider_id="abc123")
-        rec = L.send_to_owner("hi", "owner-line", fake, env=OPEN)
+        rec = L.send_to_owner("hi", "owner-line", fake, env=OPEN, approval_receipt_id=RCPT)
         self.assertEqual((rec.status, rec.provider_id, rec.channel), ("sent", "abc123", "test-double"))
         self.assertEqual(fake.calls, [("owner-line", "hi")])
 
     def test_round_records_the_real_outcome(self):
-        rec = L.start_round(demo_card(), owner_contact="owner-line", env=CLOSED)
+        rec = L.start_round(demo_card(), owner_contact="owner-line")
         self.assertEqual(rec["send"]["status"], "not-sent")
         self.assertIsNone(rec["send"]["provider_id"])
 
@@ -302,8 +310,7 @@ class SendGate(unittest.TestCase):
         card = demo_card()
         for it in L.pending_items(card):
             card["field_provenance"][it.key] = {"sources": ["owner"]}
-        rec = L.start_round(card, owner_contact="x", env=OPEN,
-                            transport=FakeTransportForTestsOnly())
+        rec = L.start_round(card, owner_contact="x", hold_queue=object())
         self.assertIsNone(rec["message"])
         self.assertIsNone(rec["send"])
 

@@ -15,10 +15,12 @@ step that asks the owner:
    unconfirmed fact. At most 7 per message; the rest wait for the next round.
 2. **Write one message.** Plain text, no model. An unknown value shows as "we
    don't have this yet", never a made-up one.
-3. **Send it, only if allowed.** The send gate is closed unless
-   HELIX_LIAISON_SEND=1. Even with the gate open, nothing is "sent" unless a real
-   transport is plugged in and hands back a provider message id. Every other case
-   is recorded as not-sent with the reason. This PR ships **no** real transport.
+3. **Hold it for approval.** The message is never sent straight away. It goes
+   into SparkGatekeeper's hold queue as an action proposal (see "Hold queue"
+   below). Only after a person approves it there can the executor try a
+   transport, and only with HELIX_LIAISON_SEND=1 and a real transport that hands
+   back a provider message id. Every other case is recorded as not sent. **No**
+   real transport is wired.
 4. **Read the reply.** One line per item: "1 yes", "2 Mon-Fri 9am-5pm",
    "3 no". A structured form answer ({"1": "yes"}) works the same way.
    - "yes" confirms the draft value. "yes" to an item we have no value for
@@ -103,3 +105,26 @@ verifyChain live on a chain built from liaison rounds.
 
 What Core's confirm step does not do yet (see the PR): recompute the card's
 hash, acting_hash and previous_hash, or record previous_version.
+
+## Hold queue: the liaison's own messages (liaison_hold.py)
+
+The confirmation loop is the only human gate in the pipeline, and the liaison's
+own message to the owner waits in that gate too.
+
+1. start_round(..., hold_queue=GatekeeperHoldQueue(client)) builds an
+   action-proposal (agent-os/contracts/action-proposal.json: tool
+   liaison.owner_message, operation send, risk medium, plus card_id,
+   card_version and acting_hash) and POSTs it to SparkGatekeeper /hold.
+   The record says "held" with the hold id. Nothing is sent.
+2. A person approves the hold with a passkey, and the gatekeeper mints a signed
+   receipt.
+3. run_executor_once(client, transport) lists approved holds
+   (GET /executions/pending). It keeps only its own tool. If the gate is closed
+   or there's no transport, it leaves the hold unclaimed ("waiting"), so the
+   approval isn't used up. Otherwise it claims the hold once
+   (POST /held/:id/claim), calls the transport, and records
+   POST /held/:id/execution: "sent" only with the provider id, otherwise "failed".
+
+SPARK_GATEKEEPER_URL unset means no hold queue at all, and every message is
+not sent. There is no localhost default. /hold, /executions/pending, claim and
+execution are in Core's open HM-2 and HM-3 PRs, not on Core's main yet.
