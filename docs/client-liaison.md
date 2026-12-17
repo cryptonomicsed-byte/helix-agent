@@ -77,3 +77,29 @@ The CLI never has a transport, so "ask" always records the send as not-sent.
 - Which fields must be confirmed before going live? Today: every field the draft
   has a value for. Null fields (for example unknown prices) are asked but don't
   block, because the agent hands off on a null.
+
+## Handing the result to Core (liaison_core.py)
+
+Core (helixmain dna-foundry) owns the canonical card. A change is proposed
+(POST /cards/:id/propose) and then confirmed
+(POST /cards/:id/proposals/:pid/confirm). to_core_proposal(before, result) builds
+exactly Core's CardPatchBody: {patch, confirm, author, summary}.
+
+- patch holds only what the owner's answers changed. identity, operations and
+  voice go as partial objects, because Core merges them one level deep.
+  offerings and policies go as whole arrays, because Core replaces arrays. The
+  liaison's field_provenance entries (who, when, channel) ride along, and status
+  is included only when the liaison changed it.
+- confirm lists only the real confirmations. A rejected item is null in the patch
+  and is not in confirm. Unanswered items are left out completely.
+- Demo results are refused: the demo never reaches Core's card.
+- Version, hashes, ids and timestamps are never in the patch. Core owns them.
+
+Core's changelog chain is ported exactly: changelog_entry_hash,
+append_changelog_entry, verify_changelog and diff_cards. The tests pin golden
+vectors produced by running Core's own changelog.ts under Node. With
+HELIX_CORE_CHANGELOG_TS set to a .mts copy of that file, the tests also run Core's
+verifyChain live on a chain built from liaison rounds.
+
+What Core's confirm step does not do yet (see the PR): recompute the card's
+hash, acting_hash and previous_hash, or record previous_version.

@@ -52,6 +52,8 @@ ALLOWLIST: dict[tuple[str, str], str] = {
     ("tests/fixtures/santinos_demo_card_v4.json", "nostr-secret-hex"):
         "public demo card's own sha256 content hashes (hash, acting_hash, "
         "previous_hash, audio asset ref); they are digests, not keys",
+    ("tests/test_liaison_core.py", "nostr-secret-hex"):
+        "golden changelog entry hashes from Core's changelog.ts; sha256 digests, not keys",
 }
 
 #: Files that are binary or generated and would only produce noise.
