@@ -487,10 +487,16 @@ def send_gate_open(env: dict | None = None) -> bool:
 
 
 def send_to_owner(text: str, to: str | None, transport: Transport | None,
-                  env: dict | None = None) -> SendRecord:
-    """Send only when the gate is open AND a real transport is configured AND it
-    returns a provider id. Every other outcome is recorded as not sent."""
+                  env: dict | None = None, *, approval_receipt_id: str | None) -> SendRecord:
+    """Send only when a person approved it in the hold queue (a signed approval
+    receipt id), the gate is open, a real transport is configured, AND the
+    transport returns a provider id. Every other outcome is recorded as not sent.
+
+    Only the hold-queue executor (liaison_hold.run_executor_once) calls this,
+    after it has claimed an approved hold."""
     channel = getattr(transport, "name", None) if transport is not None else None
+    if not approval_receipt_id:
+        return SendRecord("not-sent", "not approved in the hold queue", channel, to)
     if not send_gate_open(env):
         return SendRecord("not-sent", "gate closed (%s is not 1)" % SEND_GATE_ENV, channel, to)
     if transport is None:
@@ -509,10 +515,16 @@ def send_to_owner(text: str, to: str | None, transport: Transport | None,
 # -- one round, end to end
 
 
-def start_round(card: dict, *, owner_contact: str | None, transport: Transport | None = None,
-                mode: str = PAID, env: dict | None = None, max_items: int = MAX_ITEMS) -> dict:
-    """Build the short list, render it, try to send it. Returns a plain record
-    (safe to store) of what was asked and what really happened to the send."""
+def start_round(card: dict, *, owner_contact: str | None, hold_queue=None,
+                mode: str = PAID, max_items: int = MAX_ITEMS) -> dict:
+    """Build the short list, render it, and put the message in the hold queue.
+
+    Nothing is sent here. The message waits for a person's approval in the hold
+    queue (SparkGatekeeper); only after approval does the executor
+    (liaison_hold.run_executor_once) try a transport. "hold_queue" is anything
+    with submit_owner_message(card, owner_contact, message, items) -> dict, such
+    as liaison_hold.GatekeeperHoldQueue. Without one, the record says not-sent.
+    Returns a plain record (safe to store) of what was asked and what happened."""
     if mode not in MODES:
         raise ValueError("unknown mode %r" % (mode,))
     items, deferred = build_confirmation_list(card, max_items)
@@ -525,7 +537,11 @@ def start_round(card: dict, *, owner_contact: str | None, transport: Transport |
         return record
     message = render_message(card, items)
     record["message"] = message
-    record["send"] = send_to_owner(message, owner_contact, transport, env).to_dict()
+    if hold_queue is None:
+        record["send"] = {"status": "not-sent", "reason": "no hold queue configured",
+                          "hold_id": None, "provider_id": None}
+    else:
+        record["send"] = hold_queue.submit_owner_message(card, owner_contact, message, items)
     return record
 
 
